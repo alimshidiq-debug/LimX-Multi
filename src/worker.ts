@@ -249,7 +249,8 @@ export default {
   async fetch(request: Request, env: { YTM_EXTRACTOR_URL?: string }): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
     if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
-    const url = new URL(request.url);\n    const ytmBase = String(env.YTM_EXTRACTOR_URL || "").trim().replace(/\\/$/, "");
+    const url = new URL(request.url);
+    const ytmBase = String(env.YTM_EXTRACTOR_URL || "").trim().replace(/\/+$/, "");
     const path = url.pathname.replace(/^\/music/, "") || "/";
     if (path === "/" || path === "/health") return json({ status: "ok", service: "LimX Music", version: "2.3.0", primaryProvider: "Monochrome", providers: ["Monochrome", "Confih", "PencariMusic", "YouTube Music"] });
     if (path === "/manifest.json") return json({
