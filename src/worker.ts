@@ -76,62 +76,47 @@ function parseConfih(t: any) {
     provider: "Confih"
   };
 }
-async function search(q: string, limit: number) {
-  // Provider priority: Confih is primary; use PencariMusic, then Monochrome
-  // only when the higher-priority provider is unavailable or returns no tracks.
+async function search(q: string, limit: number, ytmBase: string) {
+  // Priority: Monochrome primary, Confih fallback 1, PencariMusic fallback 2, YouTube Music fallback 3.
   const providers = [
-    {
-      name: "Confih",
-      run: async () => {
-        const data = await getJson(CONFih + "/search?q=" + encodeURIComponent(q) + "&quality=max", 6000);
-        return rowsOf(data)
-          .filter((t: any) => t && (t.id != null || t.track_id != null || t.trackId != null || t.qobuz_id != null) && (t.title || t.name))
-          .slice(0, limit)
-          .map(parseConfih);
-      }
-    },
-    {
-      name: "PencariMusic",
-      run: async () => {
-        const rows = rowsOf(await getJson(PM + "/search?q=" + encodeURIComponent(q), 5000));
-        return rows.filter((t: any) => t && t.id != null && t.title).slice(0, limit).map(parsePM);
-      }
-    },
-    {
-      name: "Monochrome",
-      run: async () => {
-        const rows = rowsOf(await getJson(MONO + "/search/tracks?q=" + encodeURIComponent(q) + "&limit=" + limit, 5000));
-        return rows.filter((t: any) => t && (t.id != null || t.trackId != null) && (t.title || t.name) && t.playable !== false).slice(0, limit).map(parseMono);
-      }
-    }
+    { name: "Monochrome", run: async () => {
+      const rows = rowsOf(await getJson(MONO + "/search/tracks?q=" + encodeURIComponent(q) + "&limit=" + limit, 5000));
+      return rows.filter((t: any) => t && (t.id != null || t.trackId != null) && (t.title || t.name) && t.playable !== false).slice(0, limit).map(parseMono);
+    }},
+    { name: "Confih", run: async () => {
+      const data = await getJson(CONFih + "/search?q=" + encodeURIComponent(q) + "&quality=max", 6000);
+      return rowsOf(data).filter((t: any) => t && (t.id != null || t.track_id != null || t.trackId != null || t.qobuz_id != null) && (t.title || t.name)).slice(0, limit).map(parseConfih);
+    }},
+    { name: "PencariMusic", run: async () => {
+      const rows = rowsOf(await getJson(PM + "/search?q=" + encodeURIComponent(q), 5000));
+      return rows.filter((t: any) => t && t.id != null && t.title).slice(0, limit).map(parsePM);
+    }},
+    { name: "YouTube Music", run: async () => {
+      if (!ytmBase) throw new Error("YTM_EXTRACTOR_URL is not configured");
+      const data = await getJson(ytmBase + "/search?q=" + encodeURIComponent(q) + "&limit=" + limit, 18000);
+      return rowsOf(data).filter((t: any) => t && t.videoId && t.title).slice(0, limit).map((t: any) => ({
+        id: "ytm::" + encodeURIComponent(String(t.videoId)), title: String(t.title),
+        artist: String(t.artist || ""), album: String(t.album || ""), albumCover: t.albumCover || null,
+        duration: Number(t.duration) || 0, audioQuality: "UNKNOWN", format: "audio", provider: "YouTube Music"
+      }));
+    }}
   ];
-
   const errors: string[] = [];
-  for (const provider of providers) {
+  for (let i = 0; i < providers.length; i++) {
     try {
-      const tracks = await provider.run();
-      if (tracks.length) {
-        return {
-          tracks: tracks.slice(0, limit),
-          total: tracks.length,
-          providers: [provider.name],
-          primaryProvider: "Confih",
-          activeProvider: provider.name,
-          fallbackUsed: provider.name !== "Confih"
-        };
-      }
+      const tracks = await providers[i].run();
+      if (tracks.length) return {
+        tracks: tracks.slice(0, limit), total: tracks.length,
+        providers: providers.slice(0, i + 1).map(p => p.name),
+        primaryProvider: "Monochrome", activeProvider: providers[i].name,
+        fallbackUsed: i > 0, fallbackLevel: i
+      };
     } catch (error) {
-      errors.push(provider.name + ": " + (error instanceof Error ? error.message : "request failed"));
+      errors.push(providers[i].name + ": " + (error instanceof Error ? error.message : "request failed"));
     }
   }
-  return {
-    tracks: [],
-    total: 0,
-    providers: [],
-    primaryProvider: "Confih",
-    fallbackUsed: true,
-    error: errors.length ? errors.join("; ") : "No tracks found from Confih or fallback providers."
-  };
+  return { tracks: [], total: 0, providers: [], primaryProvider: "Monochrome",
+    fallbackUsed: true, error: errors.length ? errors.join("; ") : "No tracks found from configured providers." };
 }
 async function diagnoseProvider(name: string, endpoint: string, parser: (data: any) => any[]) {
   const started = Date.now();
@@ -198,7 +183,7 @@ async function diagnoseProvider(name: string, endpoint: string, parser: (data: a
   }
 }
 
-async function stream(id: string, quality = "max") {
+async function stream(id: string, quality = "max", ytmBase = "") {
   const [provider, ...rest] = id.split("::");
   const trackId = decodeURIComponent(rest.join("::"));
   if (!trackId || trackId.includes("..")) throw new Error("Invalid track ID");
@@ -211,6 +196,12 @@ async function stream(id: string, quality = "max") {
     const data = await getJson(CONFih + "/stream/" + encodeURIComponent(trackId) + "?quality=" + encodeURIComponent(quality), 8000);
     if (data?.url || data?.streamUrl) return { ...data, url: data.url || data.streamUrl, provider: "Confih", fallback: false };
     throw new Error("Confih did not return a stream URL.");
+  }
+  if (provider === "ytm") {
+    if (!ytmBase) throw new Error("Set YTM_EXTRACTOR_URL to enable YouTube Music fallback.");
+    const data = await getJson(ytmBase + "/resolve/" + encodeURIComponent(trackId), 20000);
+    if (!data?.url) throw new Error("YouTube Music extractor did not return an audio URL.");
+    return { ...data, url: new URL(data.url, ytmBase).toString(), provider: "YouTube Music", fallback: true, audioQuality: "UNKNOWN" };
   }
   if (provider === "mono") {
     return {
@@ -255,12 +246,12 @@ module.exports = { searchTracks: searchTracks, getTrackStreamUrl: getTrackStream
 })();`;
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: { YTM_EXTRACTOR_URL?: string }): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
     if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
-    const url = new URL(request.url);
+    const url = new URL(request.url);\n    const ytmBase = String(env.YTM_EXTRACTOR_URL || "").trim().replace(/\\/$/, "");
     const path = url.pathname.replace(/^\/music/, "") || "/";
-    if (path === "/" || path === "/health") return json({ status: "ok", service: "LimX Music", version: "2.2.0", providers: ["PencariMusic", "Monochrome", "Confih"] });
+    if (path === "/" || path === "/health") return json({ status: "ok", service: "LimX Music", version: "2.3.0", primaryProvider: "Monochrome", providers: ["Monochrome", "Confih", "PencariMusic", "YouTube Music"] });
     if (path === "/manifest.json") return json({
       id: "com.limx.openmulti.music",
       name: "LimX Open Multi",
@@ -287,7 +278,7 @@ export default {
       }],
       "category:music": [{
         id: "alimshidiq-limx-pencarimusic",
-        name: "LimX Multi (PencariMusic + Monochrome + Confih)",
+        name: "LimX Multi (Monochrome + Confih + PencariMusic + YouTube Music)",
         author: "LimX",
         version: "2.1.0",
         code: 5,
@@ -296,7 +287,7 @@ export default {
         trusted: false,
         logo: "https://raw.githubusercontent.com/alimshidiq-debug/LimX-Multi/main/bitchord/logo.svg",
         icon: "https://raw.githubusercontent.com/alimshidiq-debug/LimX-Multi/main/bitchord/logo.svg",
-        tags: ["music", "search", "stream", "multi-provider", "confih"],
+        tags: ["music", "search", "stream", "multi-provider", "youtube-music"],
         labels: ["music", "search", "stream"]
       }]
     });
@@ -336,7 +327,7 @@ export default {
       const cache = caches.default;
       const cached = await cache.match(cacheKey);
       if (cached) return new Response(cached.body, { status: cached.status, headers: { ...Object.fromEntries(cached.headers), ...CORS, "x-limx-cache": "HIT" } });
-      const result = await search(q, limit);
+      const result = await search(q, limit, ytmBase);
       const response = json(result, 200, "public, max-age=0, s-maxage=" + SEARCH_TTL);
       if (result.tracks.length) {
         const stored = new Response(response.clone().body, {
@@ -363,7 +354,7 @@ export default {
         });
       }
       try {
-        const result = await stream(id, requestedQuality);
+        const result = await stream(id, requestedQuality, ytmBase);
         // Preference is recorded for future provider-specific negotiation.
         // Never claim requested quality unless the upstream confirms it.
         const response = json({ ...result, requestedQuality }, 200, "public, max-age=0, s-maxage=20");
