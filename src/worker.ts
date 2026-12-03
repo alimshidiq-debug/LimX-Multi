@@ -3,8 +3,10 @@ const CORS = {
   "access-control-allow-methods": "GET, OPTIONS",
   "access-control-allow-headers": "Content-Type"
 };
+const PM = "https://stream.pencarimovie.com/66ff097863dedb7ccd8401d5ffe616f3/music";
+const MONO = "https://tracks.monochrome.st";
 const CONFih = "https://bitchord.confih.tech";
-const UA = "Mozilla/5.0 (compatible; LimX-Confih/3.0)";
+const UA = "Mozilla/5.0 (compatible; LimX-Open-Multi/2.1)";
 const SEARCH_TTL = 90;
 
 function json(data: unknown, status = 200, cache = "no-store") {
@@ -29,6 +31,35 @@ function rowsOf(data: any) {
   if (Array.isArray(data?.data?.tracks)) return data.data.tracks;
   return [];
 }
+function parsePM(t: any) {
+  const duration = Number(t.duration) || 0;
+  return {
+    id: "pm::" + encodeURIComponent(String(t.id)),
+    title: String(t.title || ""),
+    artist: String(t.artist || ""),
+    album: String(t.album || ""),
+    albumCover: t.artworkURL || t.artwork || null,
+    duration: Math.round(duration > 10000 ? duration / 1000 : duration),
+    audioQuality: String(t.audioQuality || "UNKNOWN"),
+    format: String(t.format || "unknown"),
+    provider: "PencariMusic"
+  };
+}
+function parseMono(t: any) {
+  const artist = Array.isArray(t.artistNames) ? t.artistNames.join(", ") : (t.artist || "");
+  const duration = Number(t.duration) || 0;
+  return {
+    id: "mono::" + encodeURIComponent(String(t.id ?? t.trackId)),
+    title: String(t.title || t.name || ""),
+    artist: String(artist),
+    album: String(t.albumTitle || t.releaseTitle || t.album || ""),
+    albumCover: t.artwork || t.artworkURL || t.albumArtworkURL || null,
+    duration: Math.round(duration > 10000 ? duration / 1000 : duration),
+    audioQuality: String(t.audioQuality || "UNKNOWN"),
+    format: String(t.format || "unknown"),
+    provider: "Monochrome"
+  };
+}
 function parseConfih(t: any) {
   const rawId = t.id ?? t.track_id ?? t.trackId ?? t.qobuz_id;
   const duration = Number(t.duration) || 0;
@@ -46,32 +77,61 @@ function parseConfih(t: any) {
   };
 }
 async function search(q: string, limit: number) {
-  try {
-    const data = await getJson(CONFih + "/search?q=" + encodeURIComponent(q) + "&quality=max", 8000);
-    const tracks = rowsOf(data)
-      .filter((t: any) => t && (t.id != null || t.track_id != null || t.trackId != null || t.qobuz_id != null) && (t.title || t.name))
-      .slice(0, limit)
-      .map(parseConfih);
-    return {
-      tracks,
-      total: tracks.length,
-      providers: tracks.length ? ["Confih"] : [],
-      primaryProvider: "Confih",
-      activeProvider: tracks.length ? "Confih" : null,
-      fallbackUsed: false,
-      error: tracks.length ? undefined : "Confih returned no compatible tracks."
-    };
-  } catch (error) {
-    return {
-      tracks: [],
-      total: 0,
-      providers: [],
-      primaryProvider: "Confih",
-      activeProvider: null,
-      fallbackUsed: false,
-      error: "Confih: " + (error instanceof Error ? error.message : "request failed")
-    };
+  // Provider priority: Confih is primary; use PencariMusic, then Monochrome
+  // only when the higher-priority provider is unavailable or returns no tracks.
+  const providers = [
+    {
+      name: "Confih",
+      run: async () => {
+        const data = await getJson(CONFih + "/search?q=" + encodeURIComponent(q) + "&quality=max", 6000);
+        return rowsOf(data)
+          .filter((t: any) => t && (t.id != null || t.track_id != null || t.trackId != null || t.qobuz_id != null) && (t.title || t.name))
+          .slice(0, limit)
+          .map(parseConfih);
+      }
+    },
+    {
+      name: "PencariMusic",
+      run: async () => {
+        const rows = rowsOf(await getJson(PM + "/search?q=" + encodeURIComponent(q), 5000));
+        return rows.filter((t: any) => t && t.id != null && t.title).slice(0, limit).map(parsePM);
+      }
+    },
+    {
+      name: "Monochrome",
+      run: async () => {
+        const rows = rowsOf(await getJson(MONO + "/search/tracks?q=" + encodeURIComponent(q) + "&limit=" + limit, 5000));
+        return rows.filter((t: any) => t && (t.id != null || t.trackId != null) && (t.title || t.name) && t.playable !== false).slice(0, limit).map(parseMono);
+      }
+    }
+  ];
+
+  const errors: string[] = [];
+  for (const provider of providers) {
+    try {
+      const tracks = await provider.run();
+      if (tracks.length) {
+        return {
+          tracks: tracks.slice(0, limit),
+          total: tracks.length,
+          providers: [provider.name],
+          primaryProvider: "Confih",
+          activeProvider: provider.name,
+          fallbackUsed: provider.name !== "Confih"
+        };
+      }
+    } catch (error) {
+      errors.push(provider.name + ": " + (error instanceof Error ? error.message : "request failed"));
+    }
   }
+  return {
+    tracks: [],
+    total: 0,
+    providers: [],
+    primaryProvider: "Confih",
+    fallbackUsed: true,
+    error: errors.length ? errors.join("; ") : "No tracks found from Confih or fallback providers."
+  };
 }
 async function diagnoseProvider(name: string, endpoint: string, parser: (data: any) => any[]) {
   const started = Date.now();
@@ -84,37 +144,83 @@ async function diagnoseProvider(name: string, endpoint: string, parser: (data: a
     const contentType = response.headers.get("content-type") || "";
     const bodyText = await response.text();
     let data: any;
-    try { data = JSON.parse(bodyText); }
-    catch {
-      return { provider: name, ok: false, httpStatus: response.status, contentType, elapsedMs: Date.now() - started, error: "Response is not valid JSON", responsePreview: bodyText.slice(0, 240) };
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      return {
+        provider: name,
+        ok: false,
+        httpStatus: response.status,
+        contentType,
+        elapsedMs: Date.now() - started,
+        error: "Response is not valid JSON",
+        responsePreview: bodyText.slice(0, 240)
+      };
+    }
+    if (!response.ok) {
+      return {
+        provider: name,
+        ok: false,
+        httpStatus: response.status,
+        contentType,
+        elapsedMs: Date.now() - started,
+        error: "Upstream HTTP " + response.status,
+        responseKeys: data && typeof data === "object" ? Object.keys(data).slice(0, 30) : []
+      };
     }
     const rawRows = rowsOf(data);
     const parsedRows = parser(data);
+    const sample = rawRows[0];
     return {
       provider: name,
-      ok: response.ok,
+      ok: true,
       httpStatus: response.status,
       contentType,
       elapsedMs: Date.now() - started,
       topLevelKeys: data && typeof data === "object" && !Array.isArray(data) ? Object.keys(data).slice(0, 30) : [],
       rawTrackCount: rawRows.length,
       compatibleTrackCount: parsedRows.length,
-      error: response.ok ? undefined : "Upstream HTTP " + response.status
+      sampleTrackKeys: sample && typeof sample === "object" ? Object.keys(sample).slice(0, 40) : [],
+      sampleTrack: sample ? {
+        id: sample.id ?? sample.track_id ?? sample.trackId ?? sample.qobuz_id ?? null,
+        title: sample.title ?? sample.name ?? null,
+        artist: sample.artist ?? sample.artist_name ?? null
+      } : null,
+      note: rawRows.length && !parsedRows.length ? "API returned tracks, but current LimX parser did not recognize their fields." : undefined
     };
   } catch (error) {
-    return { provider: name, ok: false, elapsedMs: Date.now() - started, error: error instanceof Error ? error.message : "Request failed" };
+    return {
+      provider: name,
+      ok: false,
+      elapsedMs: Date.now() - started,
+      error: error instanceof Error ? error.message : "Request failed"
+    };
   }
 }
 
 async function stream(id: string, quality = "max") {
   const [provider, ...rest] = id.split("::");
   const trackId = decodeURIComponent(rest.join("::"));
-  if (provider !== "confih" || !trackId || trackId.includes("..")) throw new Error("Invalid Confih track ID");
-  const data = await getJson(CONFih + "/stream/" + encodeURIComponent(trackId) + "?quality=" + encodeURIComponent(quality), 10000);
-  if (data?.url || data?.streamUrl) return { ...data, url: data.url || data.streamUrl, provider: "Confih", fallback: false };
-  throw new Error("Confih did not return a stream URL.");
+  if (!trackId || trackId.includes("..")) throw new Error("Invalid track ID");
+  if (provider === "pm") {
+    const data = await getJson(PM + "/stream/" + encodeURIComponent(trackId), 7000);
+    if (data?.url) return { ...data, provider: "PencariMusic", fallback: false };
+    throw new Error("PencariMusic did not return a stream URL.");
+  }
+  if (provider === "confih") {
+    const data = await getJson(CONFih + "/stream/" + encodeURIComponent(trackId) + "?quality=" + encodeURIComponent(quality), 8000);
+    if (data?.url || data?.streamUrl) return { ...data, url: data.url || data.streamUrl, provider: "Confih", fallback: false };
+    throw new Error("Confih did not return a stream URL.");
+  }
+  if (provider === "mono") {
+    return {
+      url: MONO + "/track/" + encodeURIComponent(trackId),
+      provider: "Monochrome",
+      fallback: false
+    };
+  }
+  throw new Error("Unknown music provider.");
 }
-
 const MODULE = `(function () {
 'use strict';
 var BASE = 'https://limx-multi.alim-shidiq.workers.dev/music';
@@ -154,14 +260,14 @@ export default {
     if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/music/, "") || "/";
-    if (path === "/" || path === "/health") return json({ status: "ok", service: "LimX Music", version: "3.0.0", providers: ["Confih"] });
+    if (path === "/" || path === "/health") return json({ status: "ok", service: "LimX Music", version: "2.2.0", providers: ["PencariMusic", "Monochrome", "Confih"] });
     if (path === "/manifest.json") return json({
       id: "com.limx.openmulti.music",
-      name: "LimX Multi",
-      title: "LimX Multi",
-      displayName: "LimX Multi",
-      description: "Confih-only music search and streaming.",
-      version: "3.0.0",
+      name: "LimX Open Multi",
+      title: "LimX Open Multi",
+      displayName: "LimX Open Multi",
+      description: "Combined PencariMusic, Monochrome and Confih music search and streaming.",
+      version: "2.1.0",
       logo: "https://raw.githubusercontent.com/alimshidiq-debug/LimX-Multi/main/bitchord/logo.svg",
       icon: "https://raw.githubusercontent.com/alimshidiq-debug/LimX-Multi/main/bitchord/logo.svg",
       resources: ["search", "stream"],
@@ -180,21 +286,21 @@ export default {
         ]
       }],
       "category:music": [{
-        id: "alimshidiq-limx-confih",
-        name: "LimX Multi (Confih)",
+        id: "alimshidiq-limx-pencarimusic",
+        name: "LimX Multi (PencariMusic + Monochrome + Confih)",
         author: "LimX",
-        version: "3.0.0",
+        version: "2.1.0",
         code: 5,
         type: "MODULE",
-        download: "/music/modules/confih.js",
+        download: "/music/modules/pencarimusic.js",
         trusted: false,
         logo: "https://raw.githubusercontent.com/alimshidiq-debug/LimX-Multi/main/bitchord/logo.svg",
         icon: "https://raw.githubusercontent.com/alimshidiq-debug/LimX-Multi/main/bitchord/logo.svg",
-        tags: ["music", "search", "stream", "confih"],
+        tags: ["music", "search", "stream", "multi-provider", "confih"],
         labels: ["music", "search", "stream"]
       }]
     });
-    if (path === "/modules/confih.js" || path === "/modules/pencarimusic.js") return new Response(MODULE, {
+    if (path === "/modules/pencarimusic.js") return new Response(MODULE, {
       headers: { ...CORS, "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=300" }
     });
     if (path === "/debug/providers") {
@@ -204,12 +310,18 @@ export default {
       const checks = await Promise.all([
         diagnoseProvider("Confih", CONFih + "/search?q=" + encoded + "&quality=max", (data) =>
           rowsOf(data).filter((t: any) => t && (t.id != null || t.track_id != null || t.trackId != null || t.qobuz_id != null) && (t.title || t.name))
+        ),
+        diagnoseProvider("PencariMusic", PM + "/search?q=" + encoded, (data) =>
+          rowsOf(data).filter((t: any) => t && t.id != null && t.title)
+        ),
+        diagnoseProvider("Monochrome", MONO + "/search/tracks?q=" + encoded + "&limit=5", (data) =>
+          rowsOf(data).filter((t: any) => t && (t.id != null || t.trackId != null) && (t.title || t.name) && t.playable !== false)
         )
       ]);
       return json({
         query: q,
         primaryProvider: "Confih",
-        fallbackOrder: [],
+        fallbackOrder: ["PencariMusic", "Monochrome"],
         diagnostics: checks
       });
     }
