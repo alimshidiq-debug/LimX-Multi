@@ -76,7 +76,83 @@ function parseConfih(t: any) {
     provider: "Confih"
   };
 }
-async function search(q: string, limit: number, ytmBase: string) {
+function collectYtmTracks(root: any, limit: number) {
+  const found: any[] = [];
+  const seen = new Set<string>();
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    if (Array.isArray(node)) return node.map(textOf).filter(Boolean).join("");
+    if (node.simpleText) return String(node.simpleText);
+    if (Array.isArray(node.runs)) return node.runs.map((r: any) => r.text || "").join("");
+    return "";
+  };
+  const walk = (node: any) => {
+    if (!node || typeof node !== "object" || found.length >= limit) return;
+    const item = node.musicResponsiveListItemRenderer;
+    if (item) {
+      const columns = item.flexColumns || [];
+      const title = textOf(columns[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+      const artistAlbum = textOf(columns[1]?.musicResponsiveListItemFlexColumnRenderer?.text);
+      const third = textOf(columns[2]?.musicResponsiveListItemFlexColumnRenderer?.text);
+      const nav = item.navigationEndpoint?.watchEndpoint || item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint;
+      const videoId = nav?.videoId;
+      const thumbs = item.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+      const durationText = textOf(item.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text);
+      const durationParts = durationText.split(":").map(Number);
+      const duration = durationParts.length ? durationParts.reduce((n, v) => n * 60 + (Number.isFinite(v) ? v : 0), 0) : 0;
+      if (videoId && title && !seen.has(videoId)) {
+        seen.add(videoId);
+        found.push({
+          videoId, title,
+          artist: artistAlbum.split(" • ")[0] || artistAlbum || third,
+          album: artistAlbum.includes(" • ") ? artistAlbum.split(" • ").slice(1).join(" • ") : "",
+          albumCover: thumbs.length ? thumbs[thumbs.length - 1].url : null,
+          duration
+        });
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (value && typeof value === "object") {
+        if (Array.isArray(value)) value.forEach(walk);
+        else walk(value);
+      }
+    }
+  };
+  walk(root);
+  return found;
+}
+async function searchYouTubeMusic(q: string, limit: number) {
+  const endpoint = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "accept": "application/json",
+      "origin": "https://music.youtube.com",
+      "referer": "https://music.youtube.com/",
+      "x-origin": "https://music.youtube.com",
+      "x-youtube-client-name": "67",
+      "x-youtube-client-version": "1.20231204.01.00",
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36"
+    },
+    body: JSON.stringify({
+      context: { client: { clientName: "WEB_REMIX", clientVersion: "1.20231204.01.00", hl: "id", gl: "ID" } },
+      query: q
+    }),
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!response.ok) throw new Error("YouTube Music InnerTube HTTP " + response.status);
+  const data: any = await response.json();
+  return collectYtmTracks(data, limit).map((t: any) => ({
+    id: "ytm::" + encodeURIComponent(String(t.videoId)),
+    title: String(t.title), artist: String(t.artist || ""), album: String(t.album || ""),
+    albumCover: t.albumCover, duration: Number(t.duration) || 0,
+    audioQuality: "UNKNOWN", format: "audio", provider: "YouTube Music",
+    externalUrl: "https://music.youtube.com/watch?v=" + encodeURIComponent(String(t.videoId))
+  }));
+}
+async function search(q: string, limit: number) {
   // Priority: Monochrome primary, Confih fallback 1, PencariMusic fallback 2, YouTube Music fallback 3.
   const providers = [
     { name: "Monochrome", run: async () => {
@@ -91,15 +167,7 @@ async function search(q: string, limit: number, ytmBase: string) {
       const rows = rowsOf(await getJson(PM + "/search?q=" + encodeURIComponent(q), 5000));
       return rows.filter((t: any) => t && t.id != null && t.title).slice(0, limit).map(parsePM);
     }},
-    { name: "YouTube Music", run: async () => {
-      if (!ytmBase) throw new Error("YTM_EXTRACTOR_URL is not configured");
-      const data = await getJson(ytmBase + "/search?q=" + encodeURIComponent(q) + "&limit=" + limit, 18000);
-      return rowsOf(data).filter((t: any) => t && t.videoId && t.title).slice(0, limit).map((t: any) => ({
-        id: "ytm::" + encodeURIComponent(String(t.videoId)), title: String(t.title),
-        artist: String(t.artist || ""), album: String(t.album || ""), albumCover: t.albumCover || null,
-        duration: Number(t.duration) || 0, audioQuality: "UNKNOWN", format: "audio", provider: "YouTube Music"
-      }));
-    }}
+    { name: "YouTube Music", run: async () => searchYouTubeMusic(q, limit) }
   ];
   const errors: string[] = [];
   for (let i = 0; i < providers.length; i++) {
@@ -328,7 +396,7 @@ export default {
       const cache = caches.default;
       const cached = await cache.match(cacheKey);
       if (cached) return new Response(cached.body, { status: cached.status, headers: { ...Object.fromEntries(cached.headers), ...CORS, "x-limx-cache": "HIT" } });
-      const result = await search(q, limit, ytmBase);
+      const result = await search(q, limit);
       const response = json(result, 200, "public, max-age=0, s-maxage=" + SEARCH_TTL);
       if (result.tracks.length) {
         const stored = new Response(response.clone().body, {
